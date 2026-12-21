@@ -236,7 +236,7 @@ slot (`tools/check_app_size.py`).
 
 The firmware version is the semver in [`version.txt`](version.txt). ESP-IDF
 embeds it in the app descriptor, and the boot log prints it:
-`HealthyBridge 1.2.0 for HealthyPi 6 (esp32c6) starting`.
+`HealthyBridge 1.2.1 for HealthyPi 6 (esp32c6) starting`.
 
 `sdkconfig.hp5`/`sdkconfig.hp6` are seeded once from `sdkconfig.defaults` plus
 the per-profile defaults and **ignored thereafter** — after editing a defaults
