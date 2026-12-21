@@ -18,6 +18,7 @@
 #include "form_util.h"
 #include "cfg.h"
 #include "data_store.h"
+#include "wave_stream.h"
 #include "wifi.h"
 #include "ble_gatt.h"
 #include "mqtt_pub.h"
@@ -36,7 +37,41 @@ static volatile bool  s_stream_run;     /* gates SSE tasks; cleared on stop */
 static volatile int   s_sse_clients;    /* live SSE streamers (capped) */
 
 #define SSE_MAX_CLIENTS 2
-#define SSE_CHUNK       48              /* max waveform samples per SSE tick */
+#define SSE_TICK_MS     125             /* 8 events/s */
+
+/*
+ * HealthyPi 6 ECG reaches the page pair-averaged (wave_pair_avg): 500 -> 250
+ * points/s, and the sample-to-sample 250 Hz alternation on Lead II cancels, as
+ * it does on the device display (app_m7 ui_module.c ecg_decim_add). Without it
+ * the alternation drew as a dense band over the trace. HP5 (128 S/s, no such
+ * artefact) is sent as is.
+ */
+#if defined(CONFIG_HB_PROFILE_HP6)
+#define DASH_ECG_STEP   2
+#else
+#define DASH_ECG_STEP   1
+#endif
+
+/*
+ * Points per SSE event, per channel. Each channel has its own cursor and is
+ * drained independently, so the caps only need to exceed one tick's inflow
+ * with headroom to catch up after a late tick: HP6 ECG 250 pts/s and PPG
+ * 250 S/s are ~31 per tick, HP5 128 S/s is 16. Up to 48 drains a backlog in a
+ * few ticks; the 256-sample rings (~0.5 s of HP6 ECG) bound how late is fatal.
+ */
+#define SSE_POINTS      48
+
+/* One event, worst case: the vitals members, the fixed chip/array text, and
+ * every point at its widest ("," + "-2147483648"). sse_build() can therefore
+ * never truncate an event: a truncated one fails JSON.parse() on the page and
+ * is dropped whole, which is data loss the cursors could not see. */
+#define SSE_NUM_MAX     12
+#if defined(CONFIG_HB_PROFILE_HP6)
+#define SSE_VIT_MAX     HP6_VITALS_JSON_MAX
+#else
+#define SSE_VIT_MAX     96
+#endif
+#define SSE_BUF_LEN     (SSE_VIT_MAX + 160 + 2 * SSE_POINTS * SSE_NUM_MAX)
 
 static void mdns_up(void)
 {
@@ -301,12 +336,17 @@ static esp_err_t vitals_get(httpd_req_t *req)
 }
 
 /* Stream one waveform channel as a JSON array fragment, chunked so we never
- * need a multi-KB stack buffer. `more` appends a trailing comma for the next
- * array. Buffers are static: the httpd worker runs handlers one at a time. */
-static void send_wave_array(httpd_req_t *req, enum ds_chan ch, const char *key, bool more)
+ * need a multi-KB stack buffer. `step` 2 pair-averages (HP6 ECG, see
+ * DASH_ECG_STEP). `more` appends a trailing comma for the next array. Buffers
+ * are static: the httpd worker runs handlers one at a time. */
+static void send_wave_array(httpd_req_t *req, enum ds_chan ch, const char *key,
+                            size_t step, bool more)
 {
     static int32_t samp[DS_WAVE_LEN];
     size_t n = data_store_get_wave(ch, samp, DS_WAVE_LEN);
+    if (step == 2) {
+        n = wave_pair_avg(samp, n, samp);
+    }
 
     char head[24];
     snprintf(head, sizeof(head), "\"%s\":[", key);
@@ -322,12 +362,14 @@ static void send_wave_array(httpd_req_t *req, enum ds_chan ch, const char *key, 
 static esp_err_t waveform_get(httpd_req_t *req)
 {
     char rate[24];
-    snprintf(rate, sizeof(rate), "{\"rate\":%u,", data_store_get_wave_rate());
+    /* The rate of the "ecg" array as sent, i.e. after pair-averaging on HP6. */
+    snprintf(rate, sizeof(rate), "{\"rate\":%u,",
+             (unsigned)(data_store_get_wave_rate() / DASH_ECG_STEP));
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr_chunk(req, rate);
-    send_wave_array(req, DS_CH_ECG, "ecg", true);
-    send_wave_array(req, DS_CH_PPG, "ppg", false);
+    send_wave_array(req, DS_CH_ECG, "ecg", DASH_ECG_STEP, true);
+    send_wave_array(req, DS_CH_PPG, "ppg", 1, false);
     httpd_resp_sendstr_chunk(req, "}");
     httpd_resp_sendstr_chunk(req, NULL);   /* terminate chunked response */
     return ESP_OK;
@@ -356,10 +398,29 @@ static void sse_append(char *buf, size_t sz, int *o, const char *fmt, ...)
     }
 }
 
-/* Build one SSE event into buf; returns its length. Sends only waveform
- * samples newer than *sent (capped at SSE_CHUNK) so the client scrolls
- * smoothly instead of re-fetching a whole window. */
-static int sse_build(char *buf, size_t sz, uint32_t *sent)
+/* Where one SSE client has read up to, per channel. ECG and PPG need separate
+ * cursors: on HP6 they arrive at 500 and 250 S/s. Sizing both from the ECG
+ * count (as this used to) re-sent ~17 already-sent PPG samples per event —
+ * drawn as a step back every 48 points — and the 48 cap discarded ~14 of the
+ * ~62 new ECG samples per event, ~23 % of the ECG. */
+struct sse_cursor {
+    uint32_t ecg;
+    uint32_t ppg;
+};
+
+/* Append `n` values as a JSON number list. */
+static void sse_append_list(char *buf, size_t sz, int *o, const int32_t *v, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        sse_append(buf, sz, o, "%s%ld", i ? "," : "", (long)v[i]);
+    }
+}
+
+/* Build one SSE event into buf (at least SSE_BUF_LEN); returns its length.
+ * Sends each channel's samples newer than its cursor, so the client scrolls
+ * smoothly and sees every sample exactly once (bar a ring overrun, which
+ * shows as a gap). */
+static int sse_build(char *buf, size_t sz, struct sse_cursor *cur)
 {
 #if defined(CONFIG_HB_PROFILE_HP6)
     struct hb_vitals_payload_hp6 h;
@@ -385,13 +446,13 @@ static int sse_build(char *buf, size_t sz, uint32_t *sent)
     bool bv = data_store_get_battery(&soc, &chg, NULL);
     if (bv) { snprintf(bat, sizeof(bat), "%u", soc); } else { strcpy(bat, "null"); }
 
-    int32_t ecg[SSE_CHUNK], ppg[SSE_CHUNK];
-    uint32_t cur = data_store_wave_total(DS_CH_ECG);
-    size_t want = cur - *sent;
-    if (want > SSE_CHUNK) { want = SSE_CHUNK; }
-    size_t ne = want ? data_store_get_wave(DS_CH_ECG, ecg, want) : 0;
-    size_t np = want ? data_store_get_wave(DS_CH_PPG, ppg, want) : 0;
-    *sent = cur;
+    int32_t ecg[SSE_POINTS * DASH_ECG_STEP], ppg[SSE_POINTS];
+    size_t ne = data_store_read_wave(DS_CH_ECG, &cur->ecg, ecg,
+                                     SSE_POINTS * DASH_ECG_STEP, DASH_ECG_STEP);
+    if (DASH_ECG_STEP == 2) {
+        ne = wave_pair_avg(ecg, ne, ecg);
+    }
+    size_t np = data_store_read_wave(DS_CH_PPG, &cur->ppg, ppg, SSE_POINTS, 1);
 
     int o = 0;
     sse_append(buf, sz, &o,
@@ -406,13 +467,9 @@ static int sse_build(char *buf, size_t sz, uint32_t *sent)
 #endif
         ble_gatt_is_connected() ? 1 : 0, mqtt_pub_is_connected() ? 1 : 0,
         wifi_is_connected() ? 1 : 0, rssi, bat, (bv && chg) ? 1 : 0);
-    for (size_t i = 0; i < ne && o < (int)sz - 16; i++) {
-        sse_append(buf, sz, &o, "%s%ld", i ? "," : "", (long)ecg[i]);
-    }
+    sse_append_list(buf, sz, &o, ecg, ne);
     sse_append(buf, sz, &o, "],\"p\":[");
-    for (size_t i = 0; i < np && o < (int)sz - 16; i++) {
-        sse_append(buf, sz, &o, "%s%ld", i ? "," : "", (long)ppg[i]);
-    }
+    sse_append_list(buf, sz, &o, ppg, np);
     sse_append(buf, sz, &o, "]}\n\n");
     return o;
 }
@@ -423,15 +480,19 @@ static void sse_task(void *arg)
     httpd_resp_set_type(req, "text/event-stream");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
 
-    uint32_t sent = data_store_wave_total(DS_CH_ECG);   /* start live, no backlog */
-    char buf[1400];
+    /* Start live, no backlog. */
+    struct sse_cursor cur = {
+        .ecg = data_store_wave_total(DS_CH_ECG),
+        .ppg = data_store_wave_total(DS_CH_PPG),
+    };
+    char buf[SSE_BUF_LEN];
 
     while (s_stream_run) {
-        int len = sse_build(buf, sizeof(buf), &sent);
+        int len = sse_build(buf, sizeof(buf), &cur);
         if (httpd_resp_send_chunk(req, buf, len) != ESP_OK) {
             break;   /* client closed the connection */
         }
-        vTaskDelay(pdMS_TO_TICKS(125));
+        vTaskDelay(pdMS_TO_TICKS(SSE_TICK_MS));
     }
     httpd_resp_send_chunk(req, NULL, 0);
     httpd_req_async_handler_complete(req);
