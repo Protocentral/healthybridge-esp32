@@ -79,8 +79,17 @@ void data_store_get_vitals(struct hb_vitals_payload *out);
  * Returns the number copied (<= min(max_samples, DS_WAVE_LEN, available)). */
 size_t data_store_get_wave(enum ds_chan ch, int32_t *out, size_t max_samples);
 
-/* Total samples ever pushed to a channel (monotonic) — lets a streaming
- * consumer compute how many new samples to fetch since it last read. */
+/* Incremental read for a streaming consumer: copy the samples of `ch` pushed
+ * since *cursor (oldest-first, at most max_samples, count rounded down to a
+ * multiple of step) and advance *cursor past them. Start a client at
+ * data_store_wave_total(ch) to stream live with no backlog. Each channel needs
+ * its own cursor: channels arrive at different rates (HP6: ECG 500, PPG 250).
+ * See wave_ring_read() for the overrun behaviour. */
+size_t data_store_read_wave(enum ds_chan ch, uint32_t *cursor, int32_t *out,
+                            size_t max_samples, size_t step);
+
+/* Total samples ever pushed to a channel (monotonic) — the starting cursor for
+ * data_store_read_wave(). */
 uint32_t data_store_wave_total(enum ds_chan ch);
 
 /* Last sample rate reported in a BIOSIG batch (Hz); 0 until first batch. */

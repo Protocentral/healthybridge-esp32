@@ -5,6 +5,7 @@ set(hb_srcs
     "hb_codec.c"
     "hb_transport_uart.c"
     "data_store.c"
+    "wave_stream.c"
     "ble_gatt.c"
     "control.c"
     "cfg.c"

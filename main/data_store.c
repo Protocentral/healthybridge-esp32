@@ -7,12 +7,14 @@
 #include "freertos/semphr.h"
 
 #include "data_store.h"
+#include "wave_stream.h"
 
 /* One waveform channel: power-of-two-free ring, newest at (head-1). */
 struct ds_wave {
     int32_t  buf[DS_WAVE_LEN];
     uint16_t head;    /* next write index */
-    uint32_t total;   /* total samples ever written (saturates the ring) */
+    uint32_t total;   /* total samples ever written (wraps at 2^32) */
+    uint16_t held;    /* valid samples in buf, saturates at DS_WAVE_LEN */
 };
 
 static SemaphoreHandle_t s_lock;
@@ -48,6 +50,9 @@ static inline void wave_push(struct ds_wave *w, int32_t v)
     w->buf[w->head] = v;
     w->head = (w->head + 1) % DS_WAVE_LEN;
     w->total++;
+    if (w->held < DS_WAVE_LEN) {
+        w->held++;
+    }
 }
 
 void data_store_push_biosig_ch(const struct hb_biosig_payload *b, uint8_t ch_mask)
@@ -140,6 +145,20 @@ size_t data_store_get_wave(enum ds_chan ch, int32_t *out, size_t max_samples)
     for (size_t i = 0; i < n; i++) {
         out[i] = w->buf[(start + i) % DS_WAVE_LEN];
     }
+    xSemaphoreGive(s_lock);
+    return n;
+}
+
+size_t data_store_read_wave(enum ds_chan ch, uint32_t *cursor, int32_t *out,
+                            size_t max_samples, size_t step)
+{
+    if (ch >= DS_CH_N) {
+        return 0;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const struct ds_wave *w = &s_wave[ch];
+    size_t n = wave_ring_read(w->buf, DS_WAVE_LEN, w->head, w->held, w->total,
+                              cursor, out, max_samples, step);
     xSemaphoreGive(s_lock);
     return n;
 }
